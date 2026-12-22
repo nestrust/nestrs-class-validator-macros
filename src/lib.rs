@@ -16,147 +16,184 @@ pub fn derive_validate(input: TokenStream) -> TokenStream {
 }
 
 fn expand(input: DeriveInput) -> syn::Result<Tokens> {
-    const OPTIONAL: &str = "IsOptional";
-    const NESTED: &str = "ValidateNested";
     let ident = input.ident;
     let mut generics = input.generics;
-    let Data::Struct(data) = input.data else {
-        return Err(syn::Error::new_spanned(
-            ident,
-            "Validate can only be derived for structs",
-        ));
-    };
-    let Fields::Named(fields) = data.fields else {
-        return Err(syn::Error::new_spanned(
-            ident,
-            "Validate requires named struct fields",
-        ));
-    };
-
-    let mut checks = Vec::new();
-    for field in fields.named {
-        let Some(field_ident) = field.ident else {
-            continue;
-        };
-        let field_name = field_ident.to_string();
-        let field_name = field_name.strip_prefix("r#").unwrap_or(&field_name);
-        let ty = &field.ty;
-        let mut rules = Vec::new();
-        for attr in field
-            .attrs
-            .iter()
-            .filter(|attr| attr.path().is_ident("validate"))
-        {
-            let list = attr.meta.require_list()?;
-            let metas =
-                Punctuated::<Meta, Token![,]>::parse_terminated.parse2(list.tokens.clone())?;
-            if metas.is_empty() {
+    let checks = match input.data {
+        Data::Struct(data) => {
+            let Fields::Named(fields) = data.fields else {
                 return Err(syn::Error::new_spanned(
-                    list,
-                    "validate requires at least one rule",
+                    ident,
+                    "Validate requires named struct fields",
                 ));
+            };
+            let mut checks = Tokens::new();
+            for field in fields.named {
+                let name = field.ident.as_ref().unwrap();
+                checks.extend(field_checks(
+                    &field,
+                    quote!(&self.#name),
+                    &name.to_string(),
+                    &mut generics,
+                )?);
             }
-            for meta in metas {
-                let name = meta
-                    .path()
-                    .segments
-                    .last()
-                    .expect("nonempty path")
-                    .ident
-                    .clone();
-                let args = match &meta {
-                    Meta::Path(_) => Vec::new(),
-                    Meta::List(list) => Punctuated::<Expr, Token![,]>::parse_terminated
-                        .parse2(list.tokens.clone())?
-                        .into_iter()
-                        .collect(),
-                    Meta::NameValue(_) => {
-                        return Err(syn::Error::new_spanned(
-                            meta,
-                            "validate rules use Path or List syntax, e.g. IsEmail or MinLength(8)",
-                        ));
-                    }
-                };
-                let rule = name.to_string();
-                if matches!(rule.as_str(), OPTIONAL | "isOptional" | NESTED) && !args.is_empty() {
-                    return Err(syn::Error::new_spanned(
-                        name,
-                        "this validation marker does not take arguments",
-                    ));
-                }
-                rules.push((rule, args));
-            }
+            checks
         }
-
-        let optional = rules
-            .iter()
-            .any(|(name, _)| matches!(name.as_str(), OPTIONAL | "isOptional"));
-        if rules.iter().any(|(name, _)| name == NESTED) {
-            checks.push(nested(
-                ty,
-                quote!(&self.#field_ident),
-                quote!(#field_name),
-                &mut generics,
+        Data::Enum(data) => {
+            let mut arms = Vec::new();
+            for variant in data.variants {
+                let name = variant.ident;
+                let mut patterns = Vec::new();
+                let mut checks = Tokens::new();
+                for (index, field) in variant.fields.iter().enumerate() {
+                    let binding = quote::format_ident!("__validate_field_{}", index);
+                    let key = if let Some(id) = &field.ident {
+                        patterns.push(quote!(#id: #binding));
+                        id.to_string()
+                    } else {
+                        patterns.push(quote!(#binding));
+                        index.to_string()
+                    };
+                    checks.extend(field_checks(field, quote!(#binding), &key, &mut generics)?);
+                }
+                let pattern = match variant.fields {
+                    Fields::Named(_) => quote!({ #(#patterns),* }),
+                    Fields::Unnamed(_) => quote!(( #(#patterns),* )),
+                    Fields::Unit => quote!(),
+                };
+                arms.push(quote!(Self::#name #pattern => { #checks }));
+            }
+            quote!(match self { #(#arms),* })
+        }
+        Data::Union(_) => {
+            return Err(syn::Error::new_spanned(
+                ident,
+                "Validate does not support unions",
             ));
         }
-
-        let rules: Vec<_> = rules
-            .into_iter()
-            .filter(|(name, _)| !matches!(name.as_str(), OPTIONAL | "isOptional" | NESTED))
-            .collect();
-        if rules.is_empty() {
-            continue;
-        }
-        generics
-            .make_where_clause()
-            .predicates
-            .push(parse_quote!(#ty: ::class_validator::Serialize));
-
-        let simple = rules.into_iter().map(|(rule, args)| {
-            quote! {
-                {
-                    let constraints = (|| -> ::std::result::Result<
-                        ::std::vec::Vec<::serde_json::Value>, ::serde_json::Error
-                    > {
-                        Ok(::std::vec![#(::serde_json::to_value(&(#args))?),*])
-                    })();
-                    if !constraints.is_ok_and(|constraints|
-                        ::class_validator::validate_rule(#rule, &value, &constraints)
-                    ) {
-                        errors.push(::class_validator::FieldValidationError {
-                            property: #field_name.to_owned(),
-                            constraint: #rule.to_owned(),
-                            message: ::std::format!("{} failed {}", #field_name, #rule),
-                        });
-                    }
-                }
-            }
-        });
-        checks.push(quote! {
-            match ::serde_json::to_value(&self.#field_ident) {
-                Ok(value) if !(#optional && ::class_validator::is_optional_value(&value)) => {
-                    #(#simple)*
-                }
-                Ok(_) => {}
-                Err(_) => errors.push(::class_validator::FieldValidationError {
-                    property: #field_name.to_owned(),
-                    constraint: "Serialization".to_owned(),
-                    message: ::std::format!("{} could not be serialized for validation", #field_name),
-                }),
-            }
-        });
-    }
+    };
 
     let (impl_generics, type_generics, where_clause) = generics.split_for_impl();
     Ok(quote! {
         impl #impl_generics ::class_validator::Validate for #ident #type_generics #where_clause {
             fn validate(&self) -> ::std::result::Result<(), ::std::vec::Vec<::class_validator::FieldValidationError>> {
                 let mut errors = ::std::vec::Vec::new();
-                #(#checks)*
+                #checks
                 if errors.is_empty() { Ok(()) } else { Err(errors) }
             }
         }
     })
+}
+
+fn field_checks(
+    field: &syn::Field,
+    access: Tokens,
+    name: &str,
+    generics: &mut Generics,
+) -> syn::Result<Tokens> {
+    const OPTIONAL: &str = "IsOptional";
+    const NESTED: &str = "ValidateNested";
+    let field_name = name.strip_prefix("r#").unwrap_or(name);
+    let mut checks = Vec::new();
+    let ty = &field.ty;
+    let mut rules = Vec::new();
+    for attr in field
+        .attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("validate"))
+    {
+        let list = attr.meta.require_list()?;
+        let metas = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(list.tokens.clone())?;
+        if metas.is_empty() {
+            return Err(syn::Error::new_spanned(
+                list,
+                "validate requires at least one rule",
+            ));
+        }
+        for meta in metas {
+            let name = meta
+                .path()
+                .segments
+                .last()
+                .expect("nonempty path")
+                .ident
+                .clone();
+            let args = match &meta {
+                Meta::Path(_) => Vec::new(),
+                Meta::List(list) => Punctuated::<Expr, Token![,]>::parse_terminated
+                    .parse2(list.tokens.clone())?
+                    .into_iter()
+                    .collect(),
+                Meta::NameValue(_) => {
+                    return Err(syn::Error::new_spanned(
+                        meta,
+                        "validate rules use Path or List syntax, e.g. IsEmail or MinLength(8)",
+                    ));
+                }
+            };
+            let rule = name.to_string();
+            if matches!(rule.as_str(), OPTIONAL | "isOptional" | NESTED) && !args.is_empty() {
+                return Err(syn::Error::new_spanned(
+                    name,
+                    "this validation marker does not take arguments",
+                ));
+            }
+            rules.push((rule, args));
+        }
+    }
+
+    let optional = rules
+        .iter()
+        .any(|(name, _)| matches!(name.as_str(), OPTIONAL | "isOptional"));
+    if rules.iter().any(|(name, _)| name == NESTED) {
+        checks.push(nested(ty, access.clone(), quote!(#field_name), generics));
+    }
+
+    let rules: Vec<_> = rules
+        .into_iter()
+        .filter(|(name, _)| !matches!(name.as_str(), OPTIONAL | "isOptional" | NESTED))
+        .collect();
+    if rules.is_empty() {
+        return Ok(quote!(#(#checks)*));
+    }
+    generics
+        .make_where_clause()
+        .predicates
+        .push(parse_quote!(#ty: ::class_validator::Serialize));
+
+    let simple = rules.into_iter().map(|(rule, args)| {
+        quote! {
+            {
+                let constraints = (|| -> ::std::result::Result<
+                    ::std::vec::Vec<::serde_json::Value>, ::serde_json::Error
+                > {
+                    Ok(::std::vec![#(::serde_json::to_value(&(#args))?),*])
+                })();
+                if !constraints.is_ok_and(|constraints|
+                    ::class_validator::validate_rule(#rule, &value, &constraints)
+                ) {
+                    errors.push(::class_validator::FieldValidationError {
+                        property: #field_name.to_owned(),
+                        constraint: #rule.to_owned(),
+                        message: ::std::format!("{} failed {}", #field_name, #rule),
+                    });
+                }
+            }
+        }
+    });
+    checks.push(quote! {
+        match ::serde_json::to_value(#access) {
+            Ok(value) if !(#optional && ::class_validator::is_optional_value(&value)) => {
+                #(#simple)*
+            }
+            Ok(_) => {}
+            Err(_) => errors.push(::class_validator::FieldValidationError {
+                property: #field_name.to_owned(),
+                constraint: "Serialization".to_owned(),
+                message: ::std::format!("{} could not be serialized for validation", #field_name),
+            }),
+        }
+    });
+    Ok(quote!(#(#checks)*))
 }
 
 fn nested(ty: &Type, field: Tokens, path: Tokens, generics: &mut Generics) -> Tokens {

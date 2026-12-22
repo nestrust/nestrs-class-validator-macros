@@ -1,7 +1,7 @@
 # nestrs-class-validator-macros
 
 Proc macro for `nestrs-class-validator`. Applications typically import
-`class_validator::Validate`, deriving it on named-field DTO structs. The
+`class_validator::Validate`, deriving it on named-field DTO structs and enums. The
 generated code uses the runtime's trait and JSON rule functions; DTO crates
 need `serde_json` when using JSON-backed rules. Supported rule names are
 implemented by the runtime, not by the derive. In particular, the `Min`,
@@ -45,3 +45,11 @@ or validation groups.
 ```sh
 cargo test --locked --all-targets
 ```
+
+## Enum fields
+
+Version 0.1.4 validates fields on the active variant. Put the rule on the
+field, for example `Inline(#[validate(ValidateNested)] TagDto)` or
+`Existing { #[validate(IsUUID)] id: String }`. Unit variants have no fields.
+Named fields use their Rust names in error paths. Tuple fields use zero-based
+positions, so the first field of the second item can report `tags.1.0.name`.
